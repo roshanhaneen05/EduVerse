@@ -10,7 +10,11 @@ import {
 } from '../models/admin.model';
 import { User } from '../models/user.model';
 import { AdminAnalyticsDashboard } from '../models/admin-analytics.model';
-import { InstructorPayload, InstructorProfile } from '../models/instructor.model';
+import {
+  InstructorPasswordResetResponse,
+  InstructorPayload,
+  InstructorProfile
+} from '../models/instructor.model';
 
 @Injectable({
   providedIn: 'root'
@@ -124,8 +128,15 @@ export class AdminService {
     );
   }
 
-  resetInstructorPassword(userId: number): Observable<{ message: string }> {
-    return this.http.post<{ message: string }>(
+  setInstructorPassword(userId: number, newPassword: string): Observable<{ message: string }> {
+    return this.http.put<{ message: string }>(
+      `${this.apiUrl}/instructors/${userId}/password`,
+      { new_password: newPassword }
+    );
+  }
+
+  resetInstructorPassword(userId: number): Observable<InstructorPasswordResetResponse> {
+    return this.http.post<InstructorPasswordResetResponse>(
       `${this.apiUrl}/instructors/${userId}/password-reset`,
       {}
     );

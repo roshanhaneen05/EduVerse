@@ -218,3 +218,112 @@ def test_instructor_filters_and_duplicate_email(client, monkeypatch):
         headers=headers,
     )
     assert duplicate.status_code == 409
+
+
+def test_admin_can_set_instructor_password_directly_and_get_fallback_setup_link(
+    client,
+    monkeypatch,
+):
+    headers = _admin_headers(client)
+
+    weak_create = client.post(
+        "/api/v1/admin/instructors",
+        json={**_instructor_payload("faculty.weak@eduverse.io"), "password": "onlyletters"},
+        headers=headers,
+    )
+    assert weak_create.status_code == 422
+
+    direct_payload = {
+        **_instructor_payload("faculty.direct@eduverse.io"),
+        "password": "DirectPassword123!",
+    }
+    created = client.post(
+        "/api/v1/admin/instructors",
+        json=direct_payload,
+        headers=headers,
+    )
+    assert created.status_code == 201
+    instructor = created.json()
+    assert instructor["email_delivery_status"] == "not_needed"
+    assert instructor["password_setup_link"] is None
+
+    login_res = client.post(
+        "/api/v1/auth/instructor-login",
+        json={"email": "faculty.direct@eduverse.io", "password": "DirectPassword123!"},
+    )
+    assert login_res.status_code == 200
+
+    weak_update = client.put(
+        f"/api/v1/admin/instructors/{instructor['user_id']}/password",
+        json={"new_password": "onlyletters"},
+        headers=headers,
+    )
+    assert weak_update.status_code == 422
+
+    updated_pwd = client.put(
+        f"/api/v1/admin/instructors/{instructor['user_id']}/password",
+        json={"new_password": "UpdatedPassword123!"},
+        headers=headers,
+    )
+    assert updated_pwd.status_code == 200
+
+    old_login = client.post(
+        "/api/v1/auth/instructor-login",
+        json={"email": "faculty.direct@eduverse.io", "password": "DirectPassword123!"},
+    )
+    assert old_login.status_code == 401
+
+    new_login = client.post(
+        "/api/v1/auth/instructor-login",
+        json={"email": "faculty.direct@eduverse.io", "password": "UpdatedPassword123!"},
+    )
+    assert new_login.status_code == 200
+
+    student_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "alex.rivera@eduverse.io", "password": "EduVerseDemo2026!"},
+    )
+    forbidden = client.put(
+        f"/api/v1/admin/instructors/{instructor['user_id']}/password",
+        json={"new_password": "BlockedChange123!"},
+        headers={"Authorization": f"Bearer {student_login.json()['access_token']}"},
+    )
+    assert forbidden.status_code == 403
+
+    monkeypatch.setattr(
+        instructor_admin,
+        "send_instructor_password_email",
+        lambda *args: (_ for _ in ()).throw(instructor_admin.EmailNotConfiguredError("no smtp")),
+    )
+    fallback_created = client.post(
+        "/api/v1/admin/instructors",
+        json=_instructor_payload("faculty.fallback@eduverse.io"),
+        headers=headers,
+    )
+    assert fallback_created.status_code == 201
+    fallback_data = fallback_created.json()
+    assert fallback_data["email_delivery_status"] == "not_configured"
+    assert fallback_data["password_setup_link"]
+    setup_token = parse_qs(urlparse(fallback_data["password_setup_link"]).query)["token"][0]
+    assert (
+        client.post(
+            "/api/v1/auth/instructor-password",
+            json={"token": setup_token, "new_password": "LinkPassword123!"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/instructor-login",
+            json={"email": "faculty.fallback@eduverse.io", "password": "LinkPassword123!"},
+        ).status_code
+        == 200
+    )
+
+    reset_fallback = client.post(
+        f"/api/v1/admin/instructors/{fallback_data['user_id']}/password-reset",
+        headers=headers,
+    )
+    assert reset_fallback.status_code == 200
+    assert reset_fallback.json()["email_delivery_status"] == "not_configured"
+    assert reset_fallback.json()["password_setup_link"]

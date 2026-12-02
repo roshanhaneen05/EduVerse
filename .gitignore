@@ -71,3 +71,6 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
+
+# Local encrypted Azure credentials
+backups/azure-postgres-credential.xml

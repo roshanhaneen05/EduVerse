@@ -12,6 +12,7 @@ export interface InstructorProfile {
   is_active: boolean;
   registered_at: string;
   email_delivery_status?: 'sent' | 'failed' | 'not_configured' | 'not_needed';
+  password_setup_link?: string | null;
 }
 
 export interface InstructorPayload {
@@ -23,9 +24,16 @@ export interface InstructorPayload {
   subject_expertise: string;
   experience_years: number;
   profile_photo_url?: string | null;
+  password?: string;
 }
 
 export interface InstructorPasswordSetupPayload {
   token: string;
   new_password: string;
+}
+
+export interface InstructorPasswordResetResponse {
+  message: string;
+  email_delivery_status?: 'sent' | 'failed' | 'not_configured' | 'not_needed';
+  password_setup_link?: string | null;
 }

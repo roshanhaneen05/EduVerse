@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from app.schemas.common import MessageResponse
 
 
 class InstructorCreate(BaseModel):
@@ -19,6 +21,14 @@ class InstructorCreate(BaseModel):
         max_length=500,
         pattern=r"^https?://\S+$",
     )
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _empty_password_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 class InstructorUpdate(BaseModel):
@@ -64,8 +74,18 @@ class InstructorResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class InstructorPasswordUpdate(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 class InstructorCreatedResponse(InstructorResponse):
     email_delivery_status: str
+    password_setup_link: Optional[str] = None
+
+
+class InstructorPasswordResetResponse(MessageResponse):
+    email_delivery_status: str
+    password_setup_link: Optional[str] = None
 
 
 class CourseInstructorAssignment(BaseModel):

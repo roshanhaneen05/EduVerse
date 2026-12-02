@@ -44,11 +44,13 @@ from app.schemas.instructor import (
     CourseInstructorAssignment,
     InstructorCreate,
     InstructorCreatedResponse,
+    InstructorPasswordResetResponse,
+    InstructorPasswordUpdate,
     InstructorResponse,
     InstructorStatusUpdate,
     InstructorUpdate,
 )
-from app.security.password import hash_password
+from app.security.password import hash_password, validate_password_strength
 from app.services.email_service import (
     EmailNotConfiguredError,
     send_instructor_password_email,
@@ -147,7 +149,7 @@ def list_instructors(
     "/instructors",
     response_model=InstructorCreatedResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Create an instructor account and email a secure password setup link",
+    summary="Create an instructor account with an optional password or email setup link",
 )
 def create_instructor(
     payload: InstructorCreate,
@@ -162,14 +164,26 @@ def create_instructor(
             detail="An account with this email address already exists.",
         )
 
+    if payload.password is not None:
+        valid, message = validate_password_strength(payload.password)
+        if not valid:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=message,
+            )
+        initial_password_hash = hash_password(payload.password)
+    else:
+        initial_password_hash = hash_password(secrets.token_urlsafe(32))
+
     user = create_user(
         mongo_db,
         full_name=payload.full_name.strip(),
         email=normalized_email,
-        password_hash=hash_password(secrets.token_urlsafe(32)),
+        password_hash=initial_password_hash,
         role=UserRole.INSTRUCTOR.value,
         is_active=True,
     )
+    setup_link: Optional[str] = None
     try:
         profile = create_instructor_profile(
             mongo_db,
@@ -183,17 +197,25 @@ def create_instructor(
             profile_photo_url=payload.profile_photo_url.strip() if payload.profile_photo_url else None,
             registered_at=user.created_at,
         )
-        setup_link = _issue_password_link(mongo_db, user, "setup")
+        if payload.password is None:
+            setup_link = _issue_password_link(mongo_db, user, "setup")
         sync_user_to_sqlite_shadow(db, user, profile=profile)
     except Exception:
         delete_user_by_id(mongo_db, user.id)
         raise
 
-    email_status = _send_password_email(user, profile, setup_link, "setup")
+    if setup_link is not None:
+        email_status = _send_password_email(user, profile, setup_link, "setup")
+        exposed_link = setup_link if email_status != "sent" else None
+    else:
+        email_status = "not_needed"
+        exposed_link = None
+
     response = _serialize_instructor(user, profile)
     return InstructorCreatedResponse(
         **response.model_dump(),
         email_delivery_status=email_status,
+        password_setup_link=exposed_link,
     )
 
 
@@ -295,9 +317,45 @@ def update_instructor_status(
     )
 
 
+@router.put(
+    "/instructors/{user_id}/password",
+    response_model=MessageResponse,
+    summary="Directly set or update an instructor password as administrator",
+)
+def set_instructor_password_by_admin(
+    user_id: int,
+    payload: InstructorPasswordUpdate,
+    current_user: MongoUser = Depends(require_admin),
+    mongo_db: Database = Depends(get_mongo_db),
+    db: Session = Depends(get_db),
+):
+    user = get_user_by_id(mongo_db, user_id)
+    profile = get_instructor_profile_by_user_id(mongo_db, user_id) if user else None
+    if not user or user.role != UserRole.INSTRUCTOR.value or not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instructor not found.")
+
+    valid, message = validate_password_strength(payload.new_password)
+    if not valid:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=message,
+        )
+
+    updated_user = update_user_fields(
+        mongo_db,
+        user.id,
+        {"password_hash": hash_password(payload.new_password)},
+    )
+    if updated_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instructor not found.")
+
+    sync_or_rollback_user_shadow(mongo_db, db, user, updated_user, profile=profile)
+    return MessageResponse(message=f"Password updated successfully for {user.full_name}.")
+
+
 @router.post(
     "/instructors/{user_id}/password-reset",
-    response_model=MessageResponse,
+    response_model=InstructorPasswordResetResponse,
     summary="Send an instructor a single-use password reset link",
 )
 def reset_instructor_password(
@@ -311,7 +369,11 @@ def reset_instructor_password(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instructor not found.")
     setup_link = _issue_password_link(mongo_db, user, "reset")
     email_status = _send_password_email(user, profile, setup_link, "reset")
-    return MessageResponse(message=f"Password reset email status: {email_status}.")
+    return InstructorPasswordResetResponse(
+        message=f"Password reset email status: {email_status}.",
+        email_delivery_status=email_status,
+        password_setup_link=setup_link if email_status != "sent" else None,
+    )
 
 
 @router.delete(

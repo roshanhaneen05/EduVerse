@@ -1,11 +1,42 @@
 import { Component, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { FormBuilder, FormGroup, ReactiveFormsModule, Validators } from '@angular/forms';
-import { FormsModule } from '@angular/forms';
+import {
+  AbstractControl,
+  FormBuilder,
+  FormGroup,
+  FormsModule,
+  ReactiveFormsModule,
+  ValidationErrors,
+  Validators
+} from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { AdminCourseItem } from '../../core/models/admin.model';
 import { InstructorPayload, InstructorProfile } from '../../core/models/instructor.model';
 import { AdminService } from '../../core/services/admin.service';
+
+const PASSWORD_PATTERN = /(?=.*[A-Za-z])(?=.*\d)/;
+
+function optionalInstructorPasswordValidator(control: AbstractControl): ValidationErrors | null {
+  const password = (control.get('password')?.value || '') as string;
+  const confirm = (control.get('confirm_password')?.value || '') as string;
+  if (!password.trim() && !confirm.trim()) {
+    return null;
+  }
+  const errors: ValidationErrors = {};
+  if (password.trim().length < 8 || !PASSWORD_PATTERN.test(password.trim())) {
+    errors['passwordWeak'] = true;
+  }
+  if (password !== confirm) {
+    errors['passwordMismatch'] = true;
+  }
+  return Object.keys(errors).length ? errors : null;
+}
+
+function modalPasswordMatchValidator(control: AbstractControl): ValidationErrors | null {
+  const password = control.get('new_password')?.value;
+  const confirm = control.get('confirm_password')?.value;
+  return password && confirm && password !== confirm ? { mismatch: true } : null;
+}
 
 @Component({
   selector: 'app-instructor-management',
@@ -27,7 +58,23 @@ import { AdminService } from '../../core/services/admin.service';
 
         @if (feedbackMessage) {
           <div class="alert" [ngClass]="feedbackError ? 'alert-danger' : 'alert-success'">
-            {{ feedbackMessage }}
+            <div>{{ feedbackMessage }}</div>
+            @if (setupLink) {
+              <div class="setup-link-box">
+                <span class="setup-link-label">One-time password setup link (share with instructor):</span>
+                <div class="setup-link-row">
+                  <input
+                    class="form-input setup-link-input"
+                    [value]="setupLink"
+                    readonly
+                    (click)="$any($event.target).select()"
+                  />
+                  <button type="button" class="btn btn-sm btn-secondary" (click)="copySetupLink()">
+                    {{ linkCopied ? 'Copied!' : 'Copy Link' }}
+                  </button>
+                </div>
+              </div>
+            }
           </div>
         }
 
@@ -39,7 +86,7 @@ import { AdminService } from '../../core/services/admin.service';
                 @if (editingInstructor) {
                   <p>Instructor ID: <strong>{{ editingInstructor.instructor_id }}</strong></p>
                 } @else {
-                  <p>Instructor ID is generated automatically. A secure password setup link is emailed after saving.</p>
+                  <p>Instructor ID is generated automatically. Set a password now or leave it blank to generate a password setup link.</p>
                 }
               </div>
               <button type="button" class="btn btn-secondary" (click)="cancelEdit()">Close</button>
@@ -94,6 +141,43 @@ import { AdminService } from '../../core/services/admin.service';
                   <span>Profile Photo URL <em>(optional)</em></span>
                   <input class="form-input" type="url" formControlName="profile_photo_url" placeholder="https://..." />
                 </label>
+                @if (!editingInstructor) {
+                  <label class="field">
+                    <span>Initial Password <em>(optional — leave blank for setup link)</em></span>
+                    <div class="password-input-wrap">
+                      <input
+                        class="form-input"
+                        [type]="showCreatePassword ? 'text' : 'password'"
+                        formControlName="password"
+                        autocomplete="new-password"
+                        placeholder="Min 8 chars, include a letter and number"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-outline toggle-pwd-btn"
+                        (click)="showCreatePassword = !showCreatePassword"
+                      >
+                        {{ showCreatePassword ? 'Hide' : 'Show' }}
+                      </button>
+                    </div>
+                    @if (instructorForm.hasError('passwordWeak') && (instructorForm.get('password')?.dirty || instructorForm.get('password')?.touched)) {
+                      <small>Password must be at least 8 characters and contain a letter and a number.</small>
+                    }
+                  </label>
+                  <label class="field">
+                    <span>Confirm Initial Password</span>
+                    <input
+                      class="form-input"
+                      [type]="showCreatePassword ? 'text' : 'password'"
+                      formControlName="confirm_password"
+                      autocomplete="new-password"
+                      placeholder="Re-enter initial password"
+                    />
+                    @if (instructorForm.hasError('passwordMismatch') && (instructorForm.get('confirm_password')?.dirty || instructorForm.get('confirm_password')?.touched)) {
+                      <small>Passwords do not match.</small>
+                    }
+                  </label>
+                }
               </div>
               <div class="form-actions">
                 <button class="btn btn-secondary" type="button" (click)="cancelEdit()">Cancel</button>
@@ -205,7 +289,8 @@ import { AdminService } from '../../core/services/admin.service';
                             {{ selectedInstructorId === instructor.user_id ? 'Hide' : 'View' }}
                           </button>
                           <button class="btn btn-sm btn-secondary" type="button" (click)="startEdit(instructor)">Edit</button>
-                          <button class="btn btn-sm btn-secondary" type="button" (click)="resetPassword(instructor)">Reset Password</button>
+                          <button class="btn btn-sm btn-primary" type="button" (click)="openPasswordModal(instructor)">Set Password</button>
+                          <button class="btn btn-sm btn-secondary" type="button" (click)="resetPassword(instructor)">Reset Link</button>
                           <button
                             class="btn btn-sm"
                             [ngClass]="instructor.is_active ? 'btn-danger' : 'btn-primary'"
@@ -232,6 +317,76 @@ import { AdminService } from '../../core/services/admin.service';
               <p class="inline-error">{{ courseLoadError }}</p>
             }
           </section>
+        }
+
+        @if (passwordTarget) {
+          <div class="modal-backdrop" (click)="closePasswordModal()">
+            <div class="modal-card card" (click)="$event.stopPropagation()">
+              <div class="modal-header">
+                <div>
+                  <h3>Set Instructor Password</h3>
+                  <p class="modal-subtitle">
+                    Set a login password for <strong>{{ passwordTarget.full_name }}</strong> ({{ passwordTarget.email }}).
+                  </p>
+                </div>
+                <button type="button" class="close-modal-btn" (click)="closePasswordModal()">✕</button>
+              </div>
+
+              @if (passwordModalError) {
+                <div class="alert alert-danger">{{ passwordModalError }}</div>
+              }
+
+              <form [formGroup]="passwordModalForm" (ngSubmit)="saveInstructorPassword()">
+                <label class="field modal-field">
+                  <span>New Password *</span>
+                  <div class="password-input-wrap">
+                    <input
+                      class="form-input"
+                      [type]="showModalPassword ? 'text' : 'password'"
+                      formControlName="new_password"
+                      autocomplete="new-password"
+                      placeholder="Min 8 chars, include a letter and number"
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-outline toggle-pwd-btn"
+                      (click)="showModalPassword = !showModalPassword"
+                    >
+                      {{ showModalPassword ? 'Hide' : 'Show' }}
+                    </button>
+                  </div>
+                  @if (passwordModalForm.get('new_password')?.touched && passwordModalForm.get('new_password')?.invalid) {
+                    <small>Password must be at least 8 characters and contain a letter and a number.</small>
+                  }
+                </label>
+
+                <label class="field modal-field">
+                  <span>Confirm Password *</span>
+                  <input
+                    class="form-input"
+                    [type]="showModalPassword ? 'text' : 'password'"
+                    formControlName="confirm_password"
+                    autocomplete="new-password"
+                    placeholder="Re-enter new password"
+                  />
+                  @if (passwordModalForm.hasError('mismatch') && passwordModalForm.get('confirm_password')?.touched) {
+                    <small>Passwords do not match.</small>
+                  }
+                </label>
+
+                <div class="modal-footer">
+                  <button type="button" class="btn btn-secondary" (click)="closePasswordModal()">Cancel</button>
+                  <button
+                    type="submit"
+                    class="btn btn-primary"
+                    [disabled]="passwordModalForm.invalid || savingPassword"
+                  >
+                    {{ savingPassword ? 'Saving...' : 'Save Password' }}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
         }
       </div>
     </main>
@@ -271,6 +426,21 @@ import { AdminService } from '../../core/services/admin.service';
     .assignment-cell, .actions { display: flex; align-items: center; gap: .4rem; }
     .course-select { min-width: 155px; }
     .actions { min-width: 260px; flex-wrap: wrap; }
+    .password-input-wrap { display: flex; align-items: center; gap: .5rem; }
+    .password-input-wrap .form-input { flex: 1; }
+    .toggle-pwd-btn { white-space: nowrap; flex-shrink: 0; }
+    .setup-link-box { margin-top: .75rem; padding-top: .75rem; border-top: 1px solid rgba(0, 0, 0, .1); }
+    .setup-link-label { display: block; font-size: .85rem; font-weight: 600; margin-bottom: .4rem; }
+    .setup-link-row { display: flex; gap: .5rem; align-items: center; }
+    .setup-link-input { flex: 1; font-family: monospace; font-size: .82rem; background: #fff; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .45); display: flex; align-items: center; justify-content: center; z-index: 1000; padding: 1.5rem; }
+    .modal-card { max-width: 480px; width: 100%; padding: 1.75rem; border: 1px solid #f1c8da; }
+    .modal-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; margin-bottom: 1rem; }
+    .modal-header h3 { margin: 0 0 .3rem; font-size: 1.25rem; }
+    .modal-subtitle { margin: 0; font-size: .9rem; color: var(--text-muted); }
+    .close-modal-btn { background: none; border: none; font-size: 1.25rem; cursor: pointer; color: var(--text-muted); }
+    .modal-field { margin-bottom: 1rem; }
+    .modal-footer { display: flex; justify-content: flex-end; gap: .75rem; margin-top: 1.25rem; }
     .details-row td { background: #fff7fa; color: #52404a; }
     .details-row span { margin-left: 1.2rem; }
     .inline-error { padding: .75rem; color: #a42338; }
@@ -305,8 +475,16 @@ export class InstructorManagementComponent implements OnInit {
   courseLoadError = '';
   feedbackMessage = '';
   feedbackError = false;
+  setupLink = '';
+  linkCopied = false;
+  showCreatePassword = false;
+  passwordTarget: InstructorProfile | null = null;
+  savingPassword = false;
+  showModalPassword = false;
+  passwordModalError = '';
 
   instructorForm: FormGroup;
+  passwordModalForm: FormGroup;
 
   constructor(private fb: FormBuilder, private adminService: AdminService) {
     this.instructorForm = this.fb.group({
@@ -317,8 +495,15 @@ export class InstructorManagementComponent implements OnInit {
       department: ['', [Validators.required, Validators.minLength(2), Validators.maxLength(150)]],
       subject_expertise: ['', [Validators.required, Validators.minLength(2), Validators.maxLength(255)]],
       experience_years: [0, [Validators.required, Validators.min(0), Validators.max(60)]],
-      profile_photo_url: ['', Validators.pattern(/^(https?:\/\/\S+)?$/i)]
-    });
+      profile_photo_url: ['', Validators.pattern(/^(https?:\/\/\S+)?$/i)],
+      password: [''],
+      confirm_password: ['']
+    }, { validators: optionalInstructorPasswordValidator });
+
+    this.passwordModalForm = this.fb.group({
+      new_password: ['', [Validators.required, Validators.minLength(8), Validators.pattern(PASSWORD_PATTERN)]],
+      confirm_password: ['', [Validators.required]]
+    }, { validators: modalPasswordMatchValidator });
   }
 
   ngOnInit(): void {
@@ -358,6 +543,7 @@ export class InstructorManagementComponent implements OnInit {
 
   startCreate(): void {
     this.editingInstructor = null;
+    this.showCreatePassword = false;
     this.instructorForm.reset({
       full_name: '',
       email: '',
@@ -366,14 +552,19 @@ export class InstructorManagementComponent implements OnInit {
       department: '',
       subject_expertise: '',
       experience_years: 0,
-      profile_photo_url: ''
+      profile_photo_url: '',
+      password: '',
+      confirm_password: ''
     });
     this.formVisible = true;
     this.feedbackMessage = '';
+    this.setupLink = '';
+    this.linkCopied = false;
   }
 
   startEdit(instructor: InstructorProfile): void {
     this.editingInstructor = instructor;
+    this.showCreatePassword = false;
     this.instructorForm.reset({
       full_name: instructor.full_name,
       email: instructor.email,
@@ -382,10 +573,14 @@ export class InstructorManagementComponent implements OnInit {
       department: instructor.department,
       subject_expertise: instructor.subject_expertise,
       experience_years: instructor.experience_years,
-      profile_photo_url: instructor.profile_photo_url || ''
+      profile_photo_url: instructor.profile_photo_url || '',
+      password: '',
+      confirm_password: ''
     });
     this.formVisible = true;
     this.feedbackMessage = '';
+    this.setupLink = '';
+    this.linkCopied = false;
   }
 
   cancelEdit(): void {
@@ -425,6 +620,9 @@ export class InstructorManagementComponent implements OnInit {
       profile_photo_url: raw.profile_photo_url?.trim() || null
     };
     const editing = this.editingInstructor;
+    if (!editing && raw.password && raw.password.trim()) {
+      payload.password = raw.password.trim();
+    }
     this.saving = true;
     const request = editing
       ? this.adminService.updateInstructor(editing.user_id, payload)
@@ -435,11 +633,18 @@ export class InstructorManagementComponent implements OnInit {
         this.cancelEdit();
         if (editing) {
           this.showSuccess('Instructor profile updated.');
+        } else if (response.email_delivery_status === 'not_needed') {
+          this.showSuccess(
+            `Instructor registered (${response.email}). They can now sign in at /instructor/login with the password you set.`
+          );
+        } else if (response.email_delivery_status === 'sent') {
+          this.showSuccess(
+            `Instructor registered. A secure password setup email was sent to ${response.email}.`
+          );
         } else {
           this.showSuccess(
-            response.email_delivery_status === 'sent'
-              ? `Instructor registered. A secure password setup email was sent to ${response.email}.`
-              : `Instructor registered, but email delivery status is ${response.email_delivery_status}. Configure SMTP and use Reset Password to resend the setup link.`
+            `Instructor registered (${response.email}), but email delivery status is ${response.email_delivery_status}. Share the one-time setup link below or use Set Password.`,
+            response.password_setup_link || ''
           );
         }
         this.loadInstructors();
@@ -472,11 +677,69 @@ export class InstructorManagementComponent implements OnInit {
     });
   }
 
+  openPasswordModal(instructor: InstructorProfile): void {
+    this.passwordTarget = instructor;
+    this.showModalPassword = false;
+    this.passwordModalError = '';
+    this.passwordModalForm.reset({
+      new_password: '',
+      confirm_password: ''
+    });
+  }
+
+  closePasswordModal(): void {
+    this.passwordTarget = null;
+    this.savingPassword = false;
+    this.passwordModalError = '';
+  }
+
+  saveInstructorPassword(): void {
+    if (!this.passwordTarget || this.passwordModalForm.invalid || this.savingPassword) {
+      this.passwordModalForm.markAllAsTouched();
+      return;
+    }
+    const target = this.passwordTarget;
+    const newPassword = (this.passwordModalForm.get('new_password')?.value || '').trim();
+    this.savingPassword = true;
+    this.passwordModalError = '';
+    this.adminService.setInstructorPassword(target.user_id, newPassword).subscribe({
+      next: response => {
+        this.savingPassword = false;
+        this.closePasswordModal();
+        this.showSuccess(
+          `${response.message} ${target.full_name} can now sign in at /instructor/login.`
+        );
+      },
+      error: error => {
+        this.savingPassword = false;
+        this.passwordModalError = error.error?.detail || 'Unable to set instructor password.';
+      }
+    });
+  }
+
   resetPassword(instructor: InstructorProfile): void {
-    if (!window.confirm(`Send a secure password setup/reset link to ${instructor.email}?`)) return;
+    if (!window.confirm(`Generate/send a single-use password setup link for ${instructor.email}?`)) return;
     this.adminService.resetInstructorPassword(instructor.user_id).subscribe({
-      next: response => this.showSuccess(response.message),
+      next: response => {
+        if (response.password_setup_link) {
+          this.showSuccess(
+            `${response.message} Share the one-time setup link below or use Set Password.`,
+            response.password_setup_link
+          );
+        } else {
+          this.showSuccess(response.message);
+        }
+      },
       error: error => this.showError(error, 'Unable to send a password reset email.')
+    });
+  }
+
+  copySetupLink(): void {
+    if (!this.setupLink || !navigator.clipboard) return;
+    navigator.clipboard.writeText(this.setupLink).then(() => {
+      this.linkCopied = true;
+    }).catch(() => {
+      this.linkCopied = false;
     });
   }
 
@@ -512,13 +775,17 @@ export class InstructorManagementComponent implements OnInit {
     return name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase();
   }
 
-  private showSuccess(message: string): void {
+  private showSuccess(message: string, setupLink = ''): void {
     this.feedbackMessage = message;
     this.feedbackError = false;
+    this.setupLink = setupLink;
+    this.linkCopied = false;
   }
 
   private showError(error: { error?: { detail?: string } }, fallback: string): void {
     this.feedbackMessage = error.error?.detail || fallback;
     this.feedbackError = true;
+    this.setupLink = '';
+    this.linkCopied = false;
   }
 }

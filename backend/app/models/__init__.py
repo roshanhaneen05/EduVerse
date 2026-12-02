@@ -81,3 +81,7 @@ __all__ = [
     "QuestionPaper",
     "GeneratedQuestion",
 ]
+
+from app.models.user_mapping import UserIdMapping
+
+__all__.append('UserIdMapping')
