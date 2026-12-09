@@ -41,7 +41,46 @@ stages:
               versionSpec: "3.12"
               addToPath: true
 
-          - script: python -m pip install -r requirements.txt
+          - task: PipAuthenticate@1
+            displayName: Authenticate to Azure Artifacts Python feed
+            inputs:
+              artifactFeeds: EduVerse/eduverse-python
+
+          - script: |
+              set +e
+              diagnostic_failed=0
+
+              for host in pypi.org files.pythonhosted.org; do
+                if getent ahosts "$host" >/dev/null 2>&1; then
+                  echo "DNS lookup succeeded: $host"
+                else
+                  echo "DNS lookup failed: $host"
+                  diagnostic_failed=1
+                fi
+
+                if [ "$host" = "pypi.org" ]; then
+                  url="https://pypi.org/simple/"
+                else
+                  url="https://files.pythonhosted.org/"
+                fi
+
+                if curl --silent --show-error --location --output /dev/null \
+                  --write-out "HTTP status: %{http_code}\n" \
+                  --connect-timeout 10 --max-time 20 "$url"; then
+                  echo "HTTPS/TLS connection succeeded: $host"
+                else
+                  echo "HTTPS/TLS connection failed: $host (curl exit $?)"
+                  diagnostic_failed=1
+                fi
+              done
+
+              if [ "$diagnostic_failed" -ne 0 ]; then
+                echo "##vso[task.logissue type=warning]DNS or HTTPS diagnostics failed; pip installation will still run and report its own result."
+              fi
+            displayName: Diagnose PyPI DNS and HTTPS connectivity
+            workingDirectory: $(Build.SourcesDirectory)/backend
+
+          - script: python -m pip install --timeout 60 --retries 5 -r requirements.txt
             displayName: Install backend dependencies
             workingDirectory: $(Build.SourcesDirectory)/backend
 
@@ -89,8 +128,614 @@ stages:
         steps:
           - checkout: self
 
-          - script: docker build --tag eduverse-backend:ci --file backend/Dockerfile backend
-            displayName: Build backend image
+          - task: PipAuthenticate@1
+            displayName: Authenticate Docker build to Azure Artifacts
+            inputs:
+              artifactFeeds: EduVerse/eduverse-python
+
+          - script: |
+              set -euo pipefail
+              : "${PIP_INDEX_URL:?PipAuthenticate@1 did not provide PIP_INDEX_URL}"
+              printf '##vso[task.setsecret]%s\n' "$PIP_INDEX_URL"
+              DOCKER_BUILDKIT=1 docker build \
+                --secret id=pip_index_url,env=PIP_INDEX_URL \
+                --tag eduverse-backend:ci \
+                --file backend/Dockerfile \
+                backend
+            displayName: Build backend image with authenticated feed
 
           - script: docker build --tag eduverse-frontend:ci --file frontend/Dockerfile frontend
             displayName: Build frontend image
+
+          - task: AzureCLI@2
+            displayName: Publish validated images to Azure Container Registry
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+                ACR_NAME="eduverseacr37776"
+                ACR_LOGIN_SERVER="eduverseacr37776.azurecr.io"
+                IMAGE_TAG="$(Build.SourceVersion)-$(Build.BuildId)"
+
+                az acr login --name "$ACR_NAME"
+
+                for repository in eduverse-backend eduverse-frontend; do
+                  existing_tags=$(az acr repository show-tags \
+                    --name "$ACR_NAME" \
+                    --repository "$repository" \
+                    --output tsv)
+                  if grep -Fxq -- "$IMAGE_TAG" <<< "$existing_tags"; then
+                    echo "Tag already exists; refusing to overwrite: $repository:$IMAGE_TAG" >&2
+                    exit 1
+                  fi
+                done
+
+                docker tag eduverse-backend:ci "$ACR_LOGIN_SERVER/eduverse-backend:$IMAGE_TAG"
+                docker tag eduverse-frontend:ci "$ACR_LOGIN_SERVER/eduverse-frontend:$IMAGE_TAG"
+                docker push "$ACR_LOGIN_SERVER/eduverse-backend:$IMAGE_TAG"
+                docker push "$ACR_LOGIN_SERVER/eduverse-frontend:$IMAGE_TAG"
+
+  - stage: AKSAccessValidation
+    displayName: Manual AKS access validation
+    trigger: manual
+    jobs:
+      - job: ValidateAksAccess
+        displayName: Validate non-admin AKS access
+        steps:
+          - task: AzureCLI@2
+            displayName: Check access to the existing AKS cluster
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+
+                if ! command -v kubectl >/dev/null 2>&1; then
+                  echo "kubectl is not installed on this hosted agent; refusing to download it from dl.k8s.io." >&2
+                  exit 1
+                fi
+
+                AKS_VERSION=$(az aks show \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --query currentKubernetesVersion \
+                  --output tsv)
+                KUBECTL_VERSION=$(kubectl version --client --output=json | jq -r '.clientVersion.gitVersion')
+
+                if [[ ! "$AKS_VERSION" =~ ^([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]]; then
+                  echo "Could not parse AKS Kubernetes version: $AKS_VERSION" >&2
+                  exit 1
+                fi
+                AKS_MAJOR="${BASH_REMATCH[1]}"
+                AKS_MINOR="${BASH_REMATCH[2]}"
+
+                if [[ ! "$KUBECTL_VERSION" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+                  echo "Could not parse kubectl version: $KUBECTL_VERSION" >&2
+                  exit 1
+                fi
+                KUBECTL_MAJOR="${BASH_REMATCH[1]}"
+                KUBECTL_MINOR="${BASH_REMATCH[2]}"
+
+                if [[ "$KUBECTL_MAJOR" != "$AKS_MAJOR" ]] || (( KUBECTL_MINOR < AKS_MINOR - 1 || KUBECTL_MINOR > AKS_MINOR + 1 )); then
+                  echo "kubectl $KUBECTL_VERSION is outside the supported one-minor range for AKS $AKS_VERSION." >&2
+                  exit 1
+                fi
+                echo "Using kubectl $KUBECTL_VERSION with AKS $AKS_VERSION."
+
+                if ! command -v kubelogin >/dev/null 2>&1; then
+                  echo "kubelogin is not preinstalled; retrieving the pinned official Azure release with TLS verification and checksum validation."
+                  KUBELOGIN_VERSION="v0.2.22"
+                  KUBELOGIN_SHA256="716cbcb1880bca8f0e976b8917d06fcfe04de2c1e737eaaabbb26e2782330119"
+                  DOWNLOAD_DIR=$(mktemp -d)
+                  trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+                  curl --fail --location --silent --show-error --retry 3 \
+                    "https://github.com/Azure/kubelogin/releases/download/${KUBELOGIN_VERSION}/kubelogin-linux-amd64.zip" \
+                    --output "$DOWNLOAD_DIR/kubelogin.zip"
+                  printf '%s  %s\n' "$KUBELOGIN_SHA256" "$DOWNLOAD_DIR/kubelogin.zip" | sha256sum --check --status
+                  unzip -q "$DOWNLOAD_DIR/kubelogin.zip" -d "$DOWNLOAD_DIR/unpacked"
+                  KUBELOGIN_BINARY=$(find "$DOWNLOAD_DIR/unpacked" -type f -name kubelogin -print -quit)
+                  if [[ -z "$KUBELOGIN_BINARY" ]]; then
+                    echo "The verified kubelogin archive did not contain the expected binary." >&2
+                    exit 1
+                  fi
+                  install -m 0755 "$KUBELOGIN_BINARY" "$(Agent.TempDirectory)/kubelogin"
+                  export PATH="$(Agent.TempDirectory):$PATH"
+                  echo "##vso[task.prependpath]$(Agent.TempDirectory)"
+                fi
+                command -v kubelogin
+                test -x "$(Agent.TempDirectory)/kubelogin"
+                echo "kubelogin is installed and executable."
+
+                echo "START: az aks get-credentials"
+                if az aks get-credentials \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --overwrite-existing; then
+                  echo "SUCCESS: az aks get-credentials"
+                else
+                  status=$?
+                  echo "FAILURE: az aks get-credentials (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+                echo "START: kubelogin convert-kubeconfig -l azurecli"
+                if kubelogin convert-kubeconfig -l azurecli; then
+                  echo "SUCCESS: kubelogin convert-kubeconfig -l azurecli"
+                else
+                  status=$?
+                  echo "FAILURE: kubelogin convert-kubeconfig -l azurecli (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+                echo "START: kubectl auth whoami"
+                if WHOAMI_JSON=$(timeout 45s kubectl --request-timeout=30s auth whoami -o json); then
+                  if printf '%s\n' "$WHOAMI_JSON" | jq -e \
+                    '.status.userInfo | select(.username != null) | {username, groups}'; then
+                    echo "SUCCESS: kubectl auth whoami (username/groups)"
+                  else
+                    status=$?
+                    echo "FAILURE: could not extract username/groups (exit code $status)" >&2
+                    exit "$status"
+                  fi
+                else
+                  status=$?
+                  echo "FAILURE: kubectl auth whoami (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+                echo "START: kubectl auth can-i get pods -n default"
+                if kubectl auth can-i get pods -n default; then
+                  echo "SUCCESS: kubectl auth can-i get pods -n default"
+                else
+                  status=$?
+                  echo "FAILURE: kubectl auth can-i get pods -n default (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+  - stage: AKSDeploymentPermissionDiagnostic
+    displayName: Temporary AKS deployment-permission diagnostic
+    trigger: manual
+    dependsOn: []
+    jobs:
+      - job: CheckDeploymentPermissions
+        displayName: Check named Deployment permissions in default
+        steps:
+          - task: AzureCLI@2
+            displayName: Check non-admin AKS deployment permissions
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+
+                DOWNLOAD_DIR=$(mktemp -d)
+                trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+                KUBECTL_VERSION="v1.37.3"
+                KUBECTL_URL="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "$KUBECTL_URL" --output "$DOWNLOAD_DIR/kubectl"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "${KUBECTL_URL}.sha256" --output "$DOWNLOAD_DIR/kubectl.sha256"
+                printf '%s  %s\n' "$(cat "$DOWNLOAD_DIR/kubectl.sha256")" "$DOWNLOAD_DIR/kubectl" | sha256sum --check --status
+                install -m 0755 "$DOWNLOAD_DIR/kubectl" "$(Agent.TempDirectory)/kubectl"
+                export PATH="$(Agent.TempDirectory):$PATH"
+
+                KUBECTL_CLIENT_VERSION=$(kubectl version --client --output=json | jq -r '.clientVersion.gitVersion')
+                if [[ "$KUBECTL_CLIENT_VERSION" != "$KUBECTL_VERSION" ]]; then
+                  echo "Expected kubectl $KUBECTL_VERSION but found $KUBECTL_CLIENT_VERSION." >&2
+                  exit 1
+                fi
+
+                if ! command -v kubelogin >/dev/null 2>&1; then
+                  KUBELOGIN_VERSION="v0.2.22"
+                  KUBELOGIN_SHA256="716cbcb1880bca8f0e976b8917d06fcfe04de2c1e737eaaabbb26e2782330119"
+                  curl --fail --location --silent --show-error --retry 3 \
+                    --connect-timeout 10 --max-time 120 \
+                    "https://github.com/Azure/kubelogin/releases/download/${KUBELOGIN_VERSION}/kubelogin-linux-amd64.zip" \
+                    --output "$DOWNLOAD_DIR/kubelogin.zip"
+                  printf '%s  %s\n' "$KUBELOGIN_SHA256" "$DOWNLOAD_DIR/kubelogin.zip" | sha256sum --check --status
+                  unzip -q "$DOWNLOAD_DIR/kubelogin.zip" -d "$DOWNLOAD_DIR/unpacked"
+                  KUBELOGIN_BINARY=$(find "$DOWNLOAD_DIR/unpacked" -type f -name kubelogin -print -quit)
+                  if [[ -z "$KUBELOGIN_BINARY" ]]; then
+                    echo "The verified kubelogin archive did not contain the expected binary." >&2
+                    exit 1
+                  fi
+                  install -m 0755 "$KUBELOGIN_BINARY" "$(Agent.TempDirectory)/kubelogin"
+                  export PATH="$(Agent.TempDirectory):$PATH"
+                fi
+
+                echo "START: az aks get-credentials"
+                if timeout 60s az aks get-credentials \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --overwrite-existing; then
+                  echo "SUCCESS: az aks get-credentials"
+                else
+                  status=$?
+                  echo "FAILURE: az aks get-credentials (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+                kubelogin convert-kubeconfig -l azurecli
+
+                echo "START: kubectl auth whoami (username/groups)"
+                if WHOAMI_JSON=$(timeout 45s kubectl --request-timeout=30s auth whoami -o json); then
+                  if printf '%s\n' "$WHOAMI_JSON" | jq -e \
+                    '.status.userInfo | select(.username != null) | {username, groups}'; then
+                    echo "SUCCESS: kubectl auth whoami (username/groups)"
+                  else
+                    status=$?
+                    echo "ERROR: kubectl auth whoami returned JSON without readable username/groups (jq exit code $status); continuing to permission checks." >&2
+                  fi
+                else
+                  status=$?
+                  if [[ "$status" -eq 124 ]]; then
+                    echo "ERROR: kubectl auth whoami timed out after 45 seconds; continuing to permission checks." >&2
+                  else
+                    echo "ERROR: kubectl auth whoami failed with exit code $status; continuing to permission checks." >&2
+                  fi
+                fi
+
+                permission_denied=0
+                diagnostic_error=0
+
+                check_permission() {
+                  local verb="$1"
+                  local deployment="$2"
+                  local output
+                  local status
+
+                  echo "START: $verb deployments.apps/$deployment in default"
+                  if output=$(timeout 45s kubectl --request-timeout=30s auth can-i \
+                    "$verb" "deployments.apps/$deployment" --namespace default); then
+                    if [[ "$output" == "yes" ]]; then
+                      echo "RESULT: ALLOWED $verb deployments.apps/$deployment in default"
+                    else
+                      echo "RESULT: ERROR unexpected kubectl auth can-i output for $verb deployments.apps/$deployment: $output" >&2
+                      diagnostic_error=1
+                    fi
+                  else
+                    status=$?
+                    if [[ "$status" -eq 124 ]]; then
+                      echo "RESULT: ERROR timeout for $verb deployments.apps/$deployment in default" >&2
+                      diagnostic_error=1
+                    elif [[ "$output" == "no" || "$output" == "no - "* ]]; then
+                      echo "RESULT: DENIED $verb deployments.apps/$deployment in default ($output)"
+                      permission_denied=1
+                    else
+                      echo "RESULT: ERROR $verb deployments.apps/$deployment in default (exit code $status)" >&2
+                      if [[ -n "$output" ]]; then
+                        printf '%s\n' "$output" >&2
+                      fi
+                      diagnostic_error=1
+                    fi
+                  fi
+                }
+
+                for deployment in eduverse-backend eduverse-frontend; do
+                  for verb in get patch list watch; do
+                    check_permission "$verb" "$deployment"
+                  done
+                done
+
+                if [[ "$diagnostic_error" -ne 0 ]]; then
+                  echo "Diagnostic encountered command or API errors." >&2
+                  exit 2
+                fi
+                if [[ "$permission_denied" -ne 0 ]]; then
+                  echo "One or more deployment permissions are denied." >&2
+                  exit 1
+                fi
+                echo "All requested deployment permissions are allowed."
+
+  - stage: AKSDeployment
+    displayName: Deploy current images to production AKS
+    dependsOn:
+      - Docker
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    lockBehavior: sequential
+    # An Azure DevOps administrator or service-connection owner must enable the Exclusive lock check on EduVerse-Azure-CD.
+    # lockBehavior controls lock queue behavior; it does not enable the Exclusive lock check.
+    jobs:
+      - job: DeployToAks
+        displayName: Deploy and verify current images
+        steps:
+          - task: AzureCLI@2
+            displayName: Deploy current images to AKS
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+
+                ACR_NAME="eduverseacr37776"
+                ACR_LOGIN_SERVER="eduverseacr37776.azurecr.io"
+                IMAGE_TAG="$(Build.SourceVersion)-$(Build.BuildId)"
+                BACKEND_IMAGE="$ACR_LOGIN_SERVER/eduverse-backend:$IMAGE_TAG"
+                FRONTEND_IMAGE="$ACR_LOGIN_SERVER/eduverse-frontend:$IMAGE_TAG"
+                ACR_CHECK_FAILED=0
+
+                echo "Checking that the current-run images exist in ACR."
+                if BACKEND_DIGEST=$(az acr repository show \
+                  --name "$ACR_NAME" \
+                  --image "eduverse-backend:$IMAGE_TAG" \
+                  --query digest \
+                  --output tsv); then
+                  if [[ -n "$BACKEND_DIGEST" && "$BACKEND_DIGEST" != "None" ]]; then
+                    echo "Verified ACR image: $BACKEND_IMAGE ($BACKEND_DIGEST)"
+                  else
+                    echo "ERROR: ACR image is missing or returned an empty digest: $BACKEND_IMAGE" >&2
+                    ACR_CHECK_FAILED=1
+                  fi
+                else
+                  status=$?
+                  echo "ERROR: ACR image is missing or unreadable: $BACKEND_IMAGE (az exit code $status)" >&2
+                  ACR_CHECK_FAILED=1
+                fi
+
+                if FRONTEND_DIGEST=$(az acr repository show \
+                  --name "$ACR_NAME" \
+                  --image "eduverse-frontend:$IMAGE_TAG" \
+                  --query digest \
+                  --output tsv); then
+                  if [[ -n "$FRONTEND_DIGEST" && "$FRONTEND_DIGEST" != "None" ]]; then
+                    echo "Verified ACR image: $FRONTEND_IMAGE ($FRONTEND_DIGEST)"
+                  else
+                    echo "ERROR: ACR image is missing or returned an empty digest: $FRONTEND_IMAGE" >&2
+                    ACR_CHECK_FAILED=1
+                  fi
+                else
+                  status=$?
+                  echo "ERROR: ACR image is missing or unreadable: $FRONTEND_IMAGE (az exit code $status)" >&2
+                  ACR_CHECK_FAILED=1
+                fi
+
+                if [[ "$ACR_CHECK_FAILED" -ne 0 ]]; then
+                  echo "ACR pre-deployment checks failed; AKS was not changed." >&2
+                  exit 1
+                fi
+
+                DOWNLOAD_DIR=$(mktemp -d)
+                trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+                install -d "$(Agent.TempDirectory)"
+
+                KUBECTL_VERSION="v1.37.3"
+                KUBECTL_URL="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "$KUBECTL_URL" --output "$DOWNLOAD_DIR/kubectl"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "${KUBECTL_URL}.sha256" --output "$DOWNLOAD_DIR/kubectl.sha256"
+                printf '%s  %s\n' "$(cat "$DOWNLOAD_DIR/kubectl.sha256")" "$DOWNLOAD_DIR/kubectl" | sha256sum --check --status
+                install -m 0755 "$DOWNLOAD_DIR/kubectl" "$(Agent.TempDirectory)/kubectl"
+
+                KUBELOGIN_VERSION="v0.2.22"
+                KUBELOGIN_SHA256="716cbcb1880bca8f0e976b8917d06fcfe04de2c1e737eaaabbb26e2782330119"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "https://github.com/Azure/kubelogin/releases/download/${KUBELOGIN_VERSION}/kubelogin-linux-amd64.zip" \
+                  --output "$DOWNLOAD_DIR/kubelogin.zip"
+                printf '%s  %s\n' "$KUBELOGIN_SHA256" "$DOWNLOAD_DIR/kubelogin.zip" | sha256sum --check --status
+                unzip -q "$DOWNLOAD_DIR/kubelogin.zip" -d "$DOWNLOAD_DIR/unpacked"
+                KUBELOGIN_BINARY=$(find "$DOWNLOAD_DIR/unpacked" -type f -name kubelogin -print -quit)
+                if [[ -z "$KUBELOGIN_BINARY" ]]; then
+                  echo "The verified kubelogin archive did not contain the expected binary." >&2
+                  exit 1
+                fi
+                install -m 0755 "$KUBELOGIN_BINARY" "$(Agent.TempDirectory)/kubelogin"
+                export PATH="$(Agent.TempDirectory):$PATH"
+                echo "##vso[task.prependpath]$(Agent.TempDirectory)"
+
+                command -v kubectl
+                command -v kubelogin
+                test -x "$(Agent.TempDirectory)/kubelogin"
+                KUBECTL_CLIENT_VERSION=$(kubectl version --client --output=json | jq -r '.clientVersion.gitVersion')
+                if [[ "$KUBECTL_CLIENT_VERSION" != "$KUBECTL_VERSION" ]]; then
+                  echo "Expected kubectl $KUBECTL_VERSION but found $KUBECTL_CLIENT_VERSION." >&2
+                  exit 1
+                fi
+                echo "Using verified kubectl $KUBECTL_CLIENT_VERSION and executable kubelogin $KUBELOGIN_VERSION."
+
+                echo "Retrieving non-admin AKS credentials."
+                if timeout 60s az aks get-credentials \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --overwrite-existing; then
+                  echo "Retrieved non-admin AKS credentials."
+                else
+                  status=$?
+                  echo "ERROR: az aks get-credentials failed (exit code $status)." >&2
+                  exit "$status"
+                fi
+
+                if timeout 45s kubelogin convert-kubeconfig -l azurecli; then
+                  echo "Converted kubeconfig for Azure CLI authentication."
+                else
+                  status=$?
+                  echo "ERROR: kubelogin convert-kubeconfig -l azurecli failed (exit code $status)." >&2
+                  exit "$status"
+                fi
+
+                echo "Capturing existing deployment images before making changes."
+                if PREVIOUS_BACKEND_IMAGE=$(timeout 45s kubectl --request-timeout=30s get deployment eduverse-backend \
+                  --namespace default \
+                  --output=json |
+                  jq -er --arg container backend '.spec.template.spec.containers[] | select(.name == $container) | .image | select(type == "string" and length > 0)'); then
+                  echo "Captured eduverse-backend/backend image: $PREVIOUS_BACKEND_IMAGE"
+                else
+                  status=$?
+                  echo "ERROR: could not read the existing image for deployment/eduverse-backend container/backend; AKS was not changed (exit code $status)." >&2
+                  exit "$status"
+                fi
+
+                if PREVIOUS_FRONTEND_IMAGE=$(timeout 45s kubectl --request-timeout=30s get deployment eduverse-frontend \
+                  --namespace default \
+                  --output=json |
+                  jq -er --arg container frontend '.spec.template.spec.containers[] | select(.name == $container) | .image | select(type == "string" and length > 0)'); then
+                  echo "Captured eduverse-frontend/frontend image: $PREVIOUS_FRONTEND_IMAGE"
+                else
+                  status=$?
+                  echo "ERROR: could not read the existing image for deployment/eduverse-frontend container/frontend; AKS was not changed (exit code $status)." >&2
+                  exit "$status"
+                fi
+
+                verify_deployment_image() {
+                  local deployment="$1"
+                  local container="$2"
+                  local expected_image="$3"
+                  local actual_image
+                  local status
+
+                  if actual_image=$(timeout 45s kubectl --request-timeout=30s get deployment "$deployment" \
+                    --namespace default \
+                    --output=json |
+                    jq -er --arg container "$container" '.spec.template.spec.containers[] | select(.name == $container) | .image | select(type == "string" and length > 0)'); then
+                    if [[ "$actual_image" == "$expected_image" ]]; then
+                      echo "Verified deployment/$deployment container/$container image: $actual_image"
+                      return 0
+                    fi
+                    echo "ERROR: deployment/$deployment container/$container has image $actual_image; expected $expected_image." >&2
+                    return 1
+                  else
+                    status=$?
+                    echo "ERROR: could not read deployment/$deployment container/$container image (exit code $status)." >&2
+                    return "$status"
+                  fi
+                }
+
+                DEPLOYMENT_ERROR=""
+                DEPLOYMENT_EXIT_STATUS=0
+
+                if kubectl --request-timeout=30s set image deployment/eduverse-backend \
+                  backend="$BACKEND_IMAGE" --namespace default; then
+                  echo "Updated eduverse-backend/backend to $BACKEND_IMAGE."
+                else
+                  DEPLOYMENT_EXIT_STATUS=$?
+                  DEPLOYMENT_ERROR="updating deployment/eduverse-backend container/backend failed"
+                fi
+
+                if [[ -z "$DEPLOYMENT_ERROR" ]]; then
+                  if kubectl --request-timeout=30s set image deployment/eduverse-frontend \
+                    frontend="$FRONTEND_IMAGE" --namespace default; then
+                    echo "Updated eduverse-frontend/frontend to $FRONTEND_IMAGE."
+                  else
+                    DEPLOYMENT_EXIT_STATUS=$?
+                    DEPLOYMENT_ERROR="updating deployment/eduverse-frontend container/frontend failed"
+                  fi
+                fi
+
+                if [[ -z "$DEPLOYMENT_ERROR" ]]; then
+                  if kubectl rollout status deployment/eduverse-backend \
+                    --namespace default --timeout=5m; then
+                    echo "Rollout succeeded: deployment/eduverse-backend."
+                  else
+                    DEPLOYMENT_EXIT_STATUS=$?
+                    DEPLOYMENT_ERROR="rollout failed for deployment/eduverse-backend"
+                  fi
+                fi
+
+                if [[ -z "$DEPLOYMENT_ERROR" ]]; then
+                  if kubectl rollout status deployment/eduverse-frontend \
+                    --namespace default --timeout=5m; then
+                    echo "Rollout succeeded: deployment/eduverse-frontend."
+                  else
+                    DEPLOYMENT_EXIT_STATUS=$?
+                    DEPLOYMENT_ERROR="rollout failed for deployment/eduverse-frontend"
+                  fi
+                fi
+
+                if [[ -z "$DEPLOYMENT_ERROR" ]]; then
+                  if verify_deployment_image eduverse-backend backend "$BACKEND_IMAGE"; then
+                    :
+                  else
+                    DEPLOYMENT_EXIT_STATUS=$?
+                    DEPLOYMENT_ERROR="image verification failed for deployment/eduverse-backend container/backend"
+                  fi
+                fi
+
+                if [[ -z "$DEPLOYMENT_ERROR" ]]; then
+                  if verify_deployment_image eduverse-frontend frontend "$FRONTEND_IMAGE"; then
+                    :
+                  else
+                    DEPLOYMENT_EXIT_STATUS=$?
+                    DEPLOYMENT_ERROR="image verification failed for deployment/eduverse-frontend container/frontend"
+                  fi
+                fi
+
+                if [[ -n "$DEPLOYMENT_ERROR" ]]; then
+                  if [[ "$DEPLOYMENT_EXIT_STATUS" -eq 0 ]]; then
+                    DEPLOYMENT_EXIT_STATUS=1
+                  fi
+                  echo "DEPLOYMENT FAILURE: $DEPLOYMENT_ERROR (exit code $DEPLOYMENT_EXIT_STATUS)." >&2
+                  echo "Attempting to restore both previously captured images." >&2
+
+                  ROLLBACK_ERRORS=()
+                  if kubectl --request-timeout=30s set image deployment/eduverse-backend \
+                    backend="$PREVIOUS_BACKEND_IMAGE" --namespace default; then
+                    echo "Rollback update succeeded: eduverse-backend/backend."
+                  else
+                    status=$?
+                    ROLLBACK_ERRORS+=("restore eduverse-backend/backend image failed (exit code $status)")
+                  fi
+
+                  if kubectl --request-timeout=30s set image deployment/eduverse-frontend \
+                    frontend="$PREVIOUS_FRONTEND_IMAGE" --namespace default; then
+                    echo "Rollback update succeeded: eduverse-frontend/frontend."
+                  else
+                    status=$?
+                    ROLLBACK_ERRORS+=("restore eduverse-frontend/frontend image failed (exit code $status)")
+                  fi
+
+                  if kubectl rollout status deployment/eduverse-backend \
+                    --namespace default --timeout=5m; then
+                    echo "Rollback rollout succeeded: deployment/eduverse-backend."
+                  else
+                    status=$?
+                    ROLLBACK_ERRORS+=("eduverse-backend rollback rollout failed (exit code $status)")
+                  fi
+
+                  if kubectl rollout status deployment/eduverse-frontend \
+                    --namespace default --timeout=5m; then
+                    echo "Rollback rollout succeeded: deployment/eduverse-frontend."
+                  else
+                    status=$?
+                    ROLLBACK_ERRORS+=("eduverse-frontend rollback rollout failed (exit code $status)")
+                  fi
+
+                  if verify_deployment_image eduverse-backend backend "$PREVIOUS_BACKEND_IMAGE"; then
+                    :
+                  else
+                    status=$?
+                    ROLLBACK_ERRORS+=("eduverse-backend rollback image verification failed (exit code $status)")
+                  fi
+
+                  if verify_deployment_image eduverse-frontend frontend "$PREVIOUS_FRONTEND_IMAGE"; then
+                    :
+                  else
+                    status=$?
+                    ROLLBACK_ERRORS+=("eduverse-frontend rollback image verification failed (exit code $status)")
+                  fi
+
+                  echo "ORIGINAL DEPLOYMENT FAILURE: $DEPLOYMENT_ERROR (exit code $DEPLOYMENT_EXIT_STATUS)." >&2
+                  if [[ "${#ROLLBACK_ERRORS[@]}" -eq 0 ]]; then
+                    echo "ROLLBACK RESULT: both previous images were restored and verified."
+                  else
+                    echo "ROLLBACK ERRORS:" >&2
+                    printf ' - %s\n' "${ROLLBACK_ERRORS[@]}" >&2
+                  fi
+                  exit "$DEPLOYMENT_EXIT_STATUS"
+                fi
+
+                echo "Deployment succeeded for both current-run images."
