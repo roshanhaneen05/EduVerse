@@ -97,7 +97,6 @@ stages:
 
   - stage: AKSAccessValidation
     displayName: Manual AKS access validation
-    dependsOn: Docker
     trigger: manual
     jobs:
       - job: ValidateAksAccess
