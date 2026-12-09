@@ -128,8 +128,21 @@ stages:
         steps:
           - checkout: self
 
-          - script: docker build --tag eduverse-backend:ci --file backend/Dockerfile backend
-            displayName: Build backend image
+          - task: PipAuthenticate@1
+            displayName: Authenticate Docker build to Azure Artifacts
+            inputs:
+              artifactFeeds: EduVerse/eduverse-python
+
+          - script: |
+              set -euo pipefail
+              : "${PIP_INDEX_URL:?PipAuthenticate@1 did not provide PIP_INDEX_URL}"
+              printf '##vso[task.setsecret]%s\n' "$PIP_INDEX_URL"
+              DOCKER_BUILDKIT=1 docker build \
+                --secret id=pip_index_url,env=PIP_INDEX_URL \
+                --tag eduverse-backend:ci \
+                --file backend/Dockerfile \
+                backend
+            displayName: Build backend image with authenticated feed
 
           - script: docker build --tag eduverse-frontend:ci --file frontend/Dockerfile frontend
             displayName: Build frontend image
