@@ -367,6 +367,24 @@ stages:
 
                 kubelogin convert-kubeconfig -l azurecli
 
+                echo "START: kubectl auth whoami (username/groups)"
+                if WHOAMI_JSON=$(timeout 45s kubectl --request-timeout=30s auth whoami -o json); then
+                  if printf '%s\n' "$WHOAMI_JSON" | jq -e \
+                    '.status.userInfo | select(.username != null) | {username, groups}'; then
+                    echo "SUCCESS: kubectl auth whoami (username/groups)"
+                  else
+                    status=$?
+                    echo "ERROR: kubectl auth whoami returned JSON without readable username/groups (jq exit code $status); continuing to permission checks." >&2
+                  fi
+                else
+                  status=$?
+                  if [[ "$status" -eq 124 ]]; then
+                    echo "ERROR: kubectl auth whoami timed out after 45 seconds; continuing to permission checks." >&2
+                  else
+                    echo "ERROR: kubectl auth whoami failed with exit code $status; continuing to permission checks." >&2
+                  fi
+                fi
+
                 permission_denied=0
                 diagnostic_error=0
 
