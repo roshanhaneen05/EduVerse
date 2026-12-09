@@ -164,14 +164,8 @@ stages:
               inlineScript: |
                 set -euo pipefail
 
-                KUBERNETES_VERSION=$(az aks show \
-                  --resource-group rg-eduverse-prod \
-                  --name aks-eduverse-prod \
-                  --query kubernetesVersion \
-                  --output tsv)
-
                 az aks install-cli \
-                  --client-version "$KUBERNETES_VERSION" \
+                  --client-version "1.36.8" \
                   --install-location "$(Agent.TempDirectory)/kubectl" \
                   --kubelogin-install-location "$(Agent.TempDirectory)/kubelogin"
                 echo "##vso[task.prependpath]$(Agent.TempDirectory)"
