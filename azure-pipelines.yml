@@ -147,6 +147,37 @@ stages:
           - script: docker build --tag eduverse-frontend:ci --file frontend/Dockerfile frontend
             displayName: Build frontend image
 
+          - task: AzureCLI@2
+            displayName: Publish validated images to Azure Container Registry
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+                ACR_NAME="eduverseacr37776"
+                ACR_LOGIN_SERVER="eduverseacr37776.azurecr.io"
+                IMAGE_TAG="$(Build.SourceVersion)-$(Build.BuildId)"
+
+                az acr login --name "$ACR_NAME"
+
+                for repository in eduverse-backend eduverse-frontend; do
+                  existing_tags=$(az acr repository show-tags \
+                    --name "$ACR_NAME" \
+                    --repository "$repository" \
+                    --output tsv)
+                  if grep -Fxq -- "$IMAGE_TAG" <<< "$existing_tags"; then
+                    echo "Tag already exists; refusing to overwrite: $repository:$IMAGE_TAG" >&2
+                    exit 1
+                  fi
+                done
+
+                docker tag eduverse-backend:ci "$ACR_LOGIN_SERVER/eduverse-backend:$IMAGE_TAG"
+                docker tag eduverse-frontend:ci "$ACR_LOGIN_SERVER/eduverse-frontend:$IMAGE_TAG"
+                docker push "$ACR_LOGIN_SERVER/eduverse-backend:$IMAGE_TAG"
+                docker push "$ACR_LOGIN_SERVER/eduverse-frontend:$IMAGE_TAG"
+
   - stage: AKSAccessValidation
     displayName: Manual AKS access validation
     trigger: manual
