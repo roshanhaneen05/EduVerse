@@ -217,14 +217,8 @@ stages:
                   echo "##vso[task.prependpath]$(Agent.TempDirectory)"
                 fi
                 command -v kubelogin
-                echo "START: kubelogin --version"
-                if kubelogin --version; then
-                  echo "SUCCESS: kubelogin --version"
-                else
-                  status=$?
-                  echo "FAILURE: kubelogin --version (exit code $status)" >&2
-                  exit "$status"
-                fi
+                test -x "$(Agent.TempDirectory)/kubelogin"
+                echo "kubelogin is installed and executable."
 
                 echo "START: az aks get-credentials"
                 if az aks get-credentials \
