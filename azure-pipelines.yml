@@ -296,3 +296,125 @@ stages:
                   echo "FAILURE: kubectl auth can-i get pods -n default (exit code $status)" >&2
                   exit "$status"
                 fi
+
+  - stage: AKSDeploymentPermissionDiagnostic
+    displayName: Temporary AKS deployment-permission diagnostic
+    trigger: manual
+    dependsOn: []
+    jobs:
+      - job: CheckDeploymentPermissions
+        displayName: Check named Deployment permissions in default
+        steps:
+          - task: AzureCLI@2
+            displayName: Check non-admin AKS deployment permissions
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+
+                DOWNLOAD_DIR=$(mktemp -d)
+                trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+                KUBECTL_VERSION="v1.37.3"
+                KUBECTL_URL="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "$KUBECTL_URL" --output "$DOWNLOAD_DIR/kubectl"
+                curl --fail --location --silent --show-error --retry 3 \
+                  --connect-timeout 10 --max-time 120 \
+                  "${KUBECTL_URL}.sha256" --output "$DOWNLOAD_DIR/kubectl.sha256"
+                printf '%s  %s\n' "$(cat "$DOWNLOAD_DIR/kubectl.sha256")" "$DOWNLOAD_DIR/kubectl" | sha256sum --check --status
+                install -m 0755 "$DOWNLOAD_DIR/kubectl" "$(Agent.TempDirectory)/kubectl"
+                export PATH="$(Agent.TempDirectory):$PATH"
+
+                KUBECTL_CLIENT_VERSION=$(kubectl version --client --output=json | jq -r '.clientVersion.gitVersion')
+                if [[ "$KUBECTL_CLIENT_VERSION" != "$KUBECTL_VERSION" ]]; then
+                  echo "Expected kubectl $KUBECTL_VERSION but found $KUBECTL_CLIENT_VERSION." >&2
+                  exit 1
+                fi
+
+                if ! command -v kubelogin >/dev/null 2>&1; then
+                  KUBELOGIN_VERSION="v0.2.22"
+                  KUBELOGIN_SHA256="716cbcb1880bca8f0e976b8917d06fcfe04de2c1e737eaaabbb26e2782330119"
+                  curl --fail --location --silent --show-error --retry 3 \
+                    --connect-timeout 10 --max-time 120 \
+                    "https://github.com/Azure/kubelogin/releases/download/${KUBELOGIN_VERSION}/kubelogin-linux-amd64.zip" \
+                    --output "$DOWNLOAD_DIR/kubelogin.zip"
+                  printf '%s  %s\n' "$KUBELOGIN_SHA256" "$DOWNLOAD_DIR/kubelogin.zip" | sha256sum --check --status
+                  unzip -q "$DOWNLOAD_DIR/kubelogin.zip" -d "$DOWNLOAD_DIR/unpacked"
+                  KUBELOGIN_BINARY=$(find "$DOWNLOAD_DIR/unpacked" -type f -name kubelogin -print -quit)
+                  if [[ -z "$KUBELOGIN_BINARY" ]]; then
+                    echo "The verified kubelogin archive did not contain the expected binary." >&2
+                    exit 1
+                  fi
+                  install -m 0755 "$KUBELOGIN_BINARY" "$(Agent.TempDirectory)/kubelogin"
+                  export PATH="$(Agent.TempDirectory):$PATH"
+                fi
+
+                echo "START: az aks get-credentials"
+                if timeout 60s az aks get-credentials \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --overwrite-existing; then
+                  echo "SUCCESS: az aks get-credentials"
+                else
+                  status=$?
+                  echo "FAILURE: az aks get-credentials (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+                kubelogin convert-kubeconfig -l azurecli
+
+                permission_denied=0
+                diagnostic_error=0
+
+                check_permission() {
+                  local verb="$1"
+                  local deployment="$2"
+                  local output
+                  local status
+
+                  echo "START: $verb deployments.apps/$deployment in default"
+                  if output=$(timeout 45s kubectl --request-timeout=30s auth can-i \
+                    "$verb" "deployments.apps/$deployment" --namespace default); then
+                    if [[ "$output" == "yes" ]]; then
+                      echo "RESULT: ALLOWED $verb deployments.apps/$deployment in default"
+                    else
+                      echo "RESULT: ERROR unexpected kubectl auth can-i output for $verb deployments.apps/$deployment: $output" >&2
+                      diagnostic_error=1
+                    fi
+                  else
+                    status=$?
+                    if [[ "$status" -eq 124 ]]; then
+                      echo "RESULT: ERROR timeout for $verb deployments.apps/$deployment in default" >&2
+                      diagnostic_error=1
+                    elif [[ "$output" == "no" || "$output" == "no - "* ]]; then
+                      echo "RESULT: DENIED $verb deployments.apps/$deployment in default ($output)"
+                      permission_denied=1
+                    else
+                      echo "RESULT: ERROR $verb deployments.apps/$deployment in default (exit code $status)" >&2
+                      if [[ -n "$output" ]]; then
+                        printf '%s\n' "$output" >&2
+                      fi
+                      diagnostic_error=1
+                    fi
+                  fi
+                }
+
+                for deployment in eduverse-backend eduverse-frontend; do
+                  for verb in get patch list watch; do
+                    check_permission "$verb" "$deployment"
+                  done
+                done
+
+                if [[ "$diagnostic_error" -ne 0 ]]; then
+                  echo "Diagnostic encountered command or API errors." >&2
+                  exit 2
+                fi
+                if [[ "$permission_denied" -ne 0 ]]; then
+                  echo "One or more deployment permissions are denied." >&2
+                  exit 1
+                fi
+                echo "All requested deployment permissions are allowed."
