@@ -41,6 +41,11 @@ stages:
               versionSpec: "3.12"
               addToPath: true
 
+          - task: PipAuthenticate@1
+            displayName: Authenticate to Azure Artifacts Python feed
+            inputs:
+              artifactFeeds: EduVerse/eduverse-python
+
           - script: |
               set +e
               diagnostic_failed=0
