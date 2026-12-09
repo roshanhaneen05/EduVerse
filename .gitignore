@@ -58,8 +58,12 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# GitHub Workflows (requires special OAuth scope)
-.github/
+# GitHub Actions workflows only; keep other .github files ignored
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/*.yml
+!.github/workflows/*.yaml
 
 # IDE & OS
 .vscode/
