@@ -37,3 +37,13 @@ EduVerse/
 - [ ] **PHASE 14 — Integration & Flow Verification**: Full system runtime testing and verification.
 - [ ] **PHASE 15 — Complete Documentation**: Architecture, API, Database, Security, and Azure migration docs.
 
+## Continuous Integration
+
+The GitHub Actions workflow at `.github/workflows/ci.yml` runs for pushes to `main` and pull requests targeting `main`. It:
+
+- Runs backend pytest tests against a temporary MongoDB service using only the `eduverse_test` database. SQLite test data is kept in the separate test database configured by `backend/tests/conftest.py`.
+- Installs frontend dependencies with `npm ci`, builds Angular for production, and runs its browser tests.
+- Builds both Docker images for verification only. It does not publish images or deploy to Azure.
+
+The backend job does not use MongoDB Atlas credentials, API keys, or production database access.
+
