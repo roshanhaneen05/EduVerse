@@ -164,11 +164,58 @@ stages:
               inlineScript: |
                 set -euo pipefail
 
-                az aks install-cli \
-                  --client-version "1.36.8" \
-                  --install-location "$(Agent.TempDirectory)/kubectl" \
-                  --kubelogin-install-location "$(Agent.TempDirectory)/kubelogin"
-                echo "##vso[task.prependpath]$(Agent.TempDirectory)"
+                if ! command -v kubectl >/dev/null 2>&1; then
+                  echo "kubectl is not installed on this hosted agent; refusing to download it from dl.k8s.io." >&2
+                  exit 1
+                fi
+
+                AKS_VERSION=$(az aks show \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --query currentKubernetesVersion \
+                  --output tsv)
+                KUBECTL_VERSION=$(kubectl version --client --output=json | jq -r '.clientVersion.gitVersion')
+
+                if [[ ! "$AKS_VERSION" =~ ^([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]]; then
+                  echo "Could not parse AKS Kubernetes version: $AKS_VERSION" >&2
+                  exit 1
+                fi
+                AKS_MAJOR="${BASH_REMATCH[1]}"
+                AKS_MINOR="${BASH_REMATCH[2]}"
+
+                if [[ ! "$KUBECTL_VERSION" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+                  echo "Could not parse kubectl version: $KUBECTL_VERSION" >&2
+                  exit 1
+                fi
+                KUBECTL_MAJOR="${BASH_REMATCH[1]}"
+                KUBECTL_MINOR="${BASH_REMATCH[2]}"
+
+                if [[ "$KUBECTL_MAJOR" != "$AKS_MAJOR" ]] || (( KUBECTL_MINOR < AKS_MINOR - 1 || KUBECTL_MINOR > AKS_MINOR + 1 )); then
+                  echo "kubectl $KUBECTL_VERSION is outside the supported one-minor range for AKS $AKS_VERSION." >&2
+                  exit 1
+                fi
+                echo "Using kubectl $KUBECTL_VERSION with AKS $AKS_VERSION."
+
+                if ! command -v kubelogin >/dev/null 2>&1; then
+                  echo "kubelogin is not preinstalled; retrieving the pinned official Azure release with TLS verification and checksum validation."
+                  KUBELOGIN_VERSION="v0.2.22"
+                  KUBELOGIN_SHA256="716cbcb1880bca8f0e976b8917d06fcfe04de2c1e737eaaabbb26e2782330119"
+                  DOWNLOAD_DIR=$(mktemp -d)
+                  trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+                  curl --fail --location --silent --show-error --retry 3 \
+                    "https://github.com/Azure/kubelogin/releases/download/${KUBELOGIN_VERSION}/kubelogin-linux-amd64.zip" \
+                    --output "$DOWNLOAD_DIR/kubelogin.zip"
+                  printf '%s  %s\n' "$KUBELOGIN_SHA256" "$DOWNLOAD_DIR/kubelogin.zip" | sha256sum --check --status
+                  unzip -q "$DOWNLOAD_DIR/kubelogin.zip" -d "$DOWNLOAD_DIR/unpacked"
+                  KUBELOGIN_BINARY=$(find "$DOWNLOAD_DIR/unpacked" -type f -name kubelogin -print -quit)
+                  if [[ -z "$KUBELOGIN_BINARY" ]]; then
+                    echo "The verified kubelogin archive did not contain the expected binary." >&2
+                    exit 1
+                  fi
+                  install -m 0755 "$KUBELOGIN_BINARY" "$(Agent.TempDirectory)/kubelogin"
+                  echo "##vso[task.prependpath]$(Agent.TempDirectory)"
+                fi
+                kubelogin --version
 
                 az aks get-credentials \
                   --resource-group rg-eduverse-prod \
