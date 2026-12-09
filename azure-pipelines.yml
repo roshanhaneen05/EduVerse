@@ -213,8 +213,10 @@ stages:
                     exit 1
                   fi
                   install -m 0755 "$KUBELOGIN_BINARY" "$(Agent.TempDirectory)/kubelogin"
+                  export PATH="$(Agent.TempDirectory):$PATH"
                   echo "##vso[task.prependpath]$(Agent.TempDirectory)"
                 fi
+                command -v kubelogin
                 kubelogin --version
 
                 az aks get-credentials \
