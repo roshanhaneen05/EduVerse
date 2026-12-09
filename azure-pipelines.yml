@@ -41,7 +41,7 @@ stages:
               versionSpec: "3.12"
               addToPath: true
 
-          - script: python -m pip install -r requirements.txt
+          - script: python -m pip install --timeout 60 --retries 5 -r requirements.txt
             displayName: Install backend dependencies
             workingDirectory: $(Build.SourcesDirectory)/backend
 
@@ -94,3 +94,43 @@ stages:
 
           - script: docker build --tag eduverse-frontend:ci --file frontend/Dockerfile frontend
             displayName: Build frontend image
+
+  - stage: AKSAccessValidation
+    displayName: Manual AKS access validation
+    dependsOn: Docker
+    trigger: manual
+    jobs:
+      - job: ValidateAksAccess
+        displayName: Validate non-admin AKS access
+        steps:
+          - task: AzureCLI@2
+            displayName: Check access to the existing AKS cluster
+            inputs:
+              azureSubscription: EduVerse-Azure-CD
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                set -euo pipefail
+
+                KUBERNETES_VERSION=$(az aks show \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --query kubernetesVersion \
+                  --output tsv)
+
+                az aks install-cli \
+                  --client-version "$KUBERNETES_VERSION" \
+                  --install-location "$(Agent.TempDirectory)/kubectl" \
+                  --kubelogin-install-location "$(Agent.TempDirectory)/kubelogin"
+                echo "##vso[task.prependpath]$(Agent.TempDirectory)"
+
+                az aks get-credentials \
+                  --resource-group rg-eduverse-prod \
+                  --name aks-eduverse-prod \
+                  --overwrite-existing
+
+                kubelogin convert-kubeconfig -l azurecli
+
+                kubectl auth whoami
+                kubectl auth can-i get pods -n default
