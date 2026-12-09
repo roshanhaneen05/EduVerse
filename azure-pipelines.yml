@@ -273,8 +273,15 @@ stages:
                 fi
 
                 echo "START: kubectl auth whoami"
-                if kubectl auth whoami; then
-                  echo "SUCCESS: kubectl auth whoami"
+                if WHOAMI_JSON=$(timeout 45s kubectl --request-timeout=30s auth whoami -o json); then
+                  if printf '%s\n' "$WHOAMI_JSON" | jq -e \
+                    '.status.userInfo | select(.username != null) | {username, groups}'; then
+                    echo "SUCCESS: kubectl auth whoami (username/groups)"
+                  else
+                    status=$?
+                    echo "FAILURE: could not extract username/groups (exit code $status)" >&2
+                    exit "$status"
+                  fi
                 else
                   status=$?
                   echo "FAILURE: kubectl auth whoami (exit code $status)" >&2
