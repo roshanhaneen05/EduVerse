@@ -217,14 +217,50 @@ stages:
                   echo "##vso[task.prependpath]$(Agent.TempDirectory)"
                 fi
                 command -v kubelogin
-                kubelogin --version
+                echo "START: kubelogin --version"
+                if kubelogin --version; then
+                  echo "SUCCESS: kubelogin --version"
+                else
+                  status=$?
+                  echo "FAILURE: kubelogin --version (exit code $status)" >&2
+                  exit "$status"
+                fi
 
-                az aks get-credentials \
+                echo "START: az aks get-credentials"
+                if az aks get-credentials \
                   --resource-group rg-eduverse-prod \
                   --name aks-eduverse-prod \
-                  --overwrite-existing
+                  --overwrite-existing; then
+                  echo "SUCCESS: az aks get-credentials"
+                else
+                  status=$?
+                  echo "FAILURE: az aks get-credentials (exit code $status)" >&2
+                  exit "$status"
+                fi
 
-                kubelogin convert-kubeconfig -l azurecli
+                echo "START: kubelogin convert-kubeconfig -l azurecli"
+                if kubelogin convert-kubeconfig -l azurecli; then
+                  echo "SUCCESS: kubelogin convert-kubeconfig -l azurecli"
+                else
+                  status=$?
+                  echo "FAILURE: kubelogin convert-kubeconfig -l azurecli (exit code $status)" >&2
+                  exit "$status"
+                fi
 
-                kubectl auth whoami
-                kubectl auth can-i get pods -n default
+                echo "START: kubectl auth whoami"
+                if kubectl auth whoami; then
+                  echo "SUCCESS: kubectl auth whoami"
+                else
+                  status=$?
+                  echo "FAILURE: kubectl auth whoami (exit code $status)" >&2
+                  exit "$status"
+                fi
+
+                echo "START: kubectl auth can-i get pods -n default"
+                if kubectl auth can-i get pods -n default; then
+                  echo "SUCCESS: kubectl auth can-i get pods -n default"
+                else
+                  status=$?
+                  echo "FAILURE: kubectl auth can-i get pods -n default (exit code $status)" >&2
+                  exit "$status"
+                fi
