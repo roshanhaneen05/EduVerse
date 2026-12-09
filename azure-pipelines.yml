@@ -41,6 +41,40 @@ stages:
               versionSpec: "3.12"
               addToPath: true
 
+          - script: |
+              set +e
+              diagnostic_failed=0
+
+              for host in pypi.org files.pythonhosted.org; do
+                if getent ahosts "$host" >/dev/null 2>&1; then
+                  echo "DNS lookup succeeded: $host"
+                else
+                  echo "DNS lookup failed: $host"
+                  diagnostic_failed=1
+                fi
+
+                if [ "$host" = "pypi.org" ]; then
+                  url="https://pypi.org/simple/"
+                else
+                  url="https://files.pythonhosted.org/"
+                fi
+
+                if curl --silent --show-error --location --output /dev/null \
+                  --write-out "HTTP status: %{http_code}\n" \
+                  --connect-timeout 10 --max-time 20 "$url"; then
+                  echo "HTTPS/TLS connection succeeded: $host"
+                else
+                  echo "HTTPS/TLS connection failed: $host (curl exit $?)"
+                  diagnostic_failed=1
+                fi
+              done
+
+              if [ "$diagnostic_failed" -ne 0 ]; then
+                echo "##vso[task.logissue type=warning]DNS or HTTPS diagnostics failed; pip installation will still run and report its own result."
+              fi
+            displayName: Diagnose PyPI DNS and HTTPS connectivity
+            workingDirectory: $(Build.SourcesDirectory)/backend
+
           - script: python -m pip install --timeout 60 --retries 5 -r requirements.txt
             displayName: Install backend dependencies
             workingDirectory: $(Build.SourcesDirectory)/backend
